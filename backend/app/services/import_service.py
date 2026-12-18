@@ -1493,11 +1493,31 @@ _DEBIT_WORDS = frozenset({
 })
 
 
+# A capital C or D right after the number of an amount cell gives its
+# direction, as in "1.500,00 D" and "5.000,00 C": a bank statement can carry
+# the letter in the value column. A lower-case "c" is left alone, since
+# "50c" reads as cents.
+_AMOUNT_CD_LETTER = re.compile(r'(?<=[\d)])\s*([CD])\s*$')
+
+
+def _read_amount_cell(cell: str, decimal_separator: str | None) -> Decimal:
+    """The signed value of one cell of the single amount column.
+
+    The letter wins over a sign, as a trailing "DR" or "CR" does in
+    normalize_amount. Raises like Decimal() on a cell that is not a number.
+    """
+    letter = _AMOUNT_CD_LETTER.search(cell)
+    if letter is None:
+        return Decimal(normalize_amount(cell, decimal_separator))
+    value = abs(Decimal(normalize_amount(cell[: letter.start()], decimal_separator)))
+    return value if letter.group(1) == "C" else -value
+
+
 def _has_negative_amount(cells, decimal_separator: str | None) -> bool:
     """Whether any readable amount cell of a column is below zero."""
     for cell in cells:
         try:
-            if Decimal(normalize_amount(cell, decimal_separator)) < 0:
+            if _read_amount_cell(cell, decimal_separator) < 0:
                 return True
         except Exception:
             continue  # Not a number: the row loop reports it.
@@ -1766,10 +1786,8 @@ def parse_csv(
                 failed_rows.append(FailedRow(line_number=reader.line_num, description=row.get(desc_col, "").strip(), raw_value=raw_val, error_reason="no_amount"))
                 continue  # Skip rows with no amount
         else:
-            amount_str = normalize_amount(row[amount_col], decimal_separator)
-
             try:
-                amount = Decimal(amount_str)
+                amount = _read_amount_cell(row[amount_col], decimal_separator)
             except Exception:
                 failed_rows.append(FailedRow(line_number=reader.line_num, description=row.get(desc_col, "").strip(), raw_value=row[amount_col], error_reason="invalid_amount"))
                 continue  # Skip invalid amounts

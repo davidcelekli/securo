@@ -285,6 +285,41 @@ async def test_portuguese_type_words_reach_the_stored_rows(
 
 
 @pytest.mark.asyncio
+async def test_amount_letters_reach_the_stored_rows(
+    client: AsyncClient, session: AsyncSession, auth_headers, test_account: Account,
+):
+    """C and D after the amount give the direction of the stored rows."""
+    csv_content = (
+        "Data;Descrição;Valor\n"
+        "05/11/2026;Salario;5.000,00 C\n"
+        "06/11/2026;Aluguel;1.500,00 D\n"
+        "07/11/2026;Mercado;400,00 D\n"
+    )
+    # Income 5000; spending 1500 + 400 = 1900.
+    expected = {"Salario": ("credit", 5000), "Aluguel": ("debit", 1500), "Mercado": ("debit", 400)}
+    preview = await client.post(
+        "/api/transactions/import/preview",
+        headers=auth_headers,
+        files={"file": ("extrato.csv", csv_content.encode("utf-8"), "text/csv")},
+    )
+    assert preview.status_code == 200
+    rows = preview.json()["transactions"]
+    assert {r["description"]: (r["type"], Decimal(r["amount"])) for r in rows} == expected
+
+    imported = await client.post(
+        "/api/transactions/import",
+        headers=auth_headers,
+        json={"account_id": str(test_account.id), "transactions": rows, "filename": "extrato.csv", "detected_format": "csv"},
+    )
+    assert imported.status_code == 201
+    assert imported.json()["imported"] == 3
+    stored = (await session.execute(
+        select(Transaction).where(Transaction.account_id == test_account.id)
+    )).scalars().all()
+    assert {t.description: (t.type, t.amount) for t in stored} == expected
+
+
+@pytest.mark.asyncio
 async def test_import_csv_with_duplicate_detection_disabled_allows_reimport(
     client: AsyncClient, auth_headers, test_account: Account,
 ):

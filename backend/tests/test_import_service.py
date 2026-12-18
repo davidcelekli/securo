@@ -2603,6 +2603,120 @@ class TestParseCsvTypeWords:
         ]
 
 
+class TestParseCsvAmountLetter:
+    """A capital C or D after the number in the amount column.
+
+    "1.500,00 D" is money out and "5.000,00 C" money in, the way a bank
+    statement can write them in its value column.
+    """
+
+    @staticmethod
+    def _totals(amounts, header="Data;Descrição;Valor", **options) -> tuple[Decimal, Decimal]:
+        """(income, spending) of a file with these cells in its amount column."""
+        csv_content = header + "\n" + "".join(
+            f"05/11/2026;Linha {i};{amount}\n" for i, amount in enumerate(amounts)
+        )
+        transactions, failed_rows = parse_csv(csv_content.encode("utf-8"), **options)
+        assert failed_rows == []
+        assert len(transactions) == len(amounts)
+        income = sum((t.amount for t in transactions if t.type == "credit"), Decimal("0"))
+        spending = sum((t.amount for t in transactions if t.type == "debit"), Decimal("0"))
+        return income, spending
+
+    @pytest.mark.parametrize("salary,rent,groceries", [
+        ("5.000,00 C", "1.500,00 D", "400,00 D"),
+        ("5.000,00C", "1.500,00D", "400,00D"),
+        ("R$ 5.000,00 C", "R$ 1.500,00 D", "R$ 400,00 D"),
+        ("5.000,00 C", "1.500,00 D", "400,00 D "),
+        ("5,000.00 C", "1,500.00 D", "400.00 D"),
+    ])
+    def test_letter_gives_the_direction(self, salary, rent, groceries):
+        # Salary 5000 in; rent 1500 and groceries 400 out: 1500 + 400 = 1900.
+        assert self._totals([salary, rent, groceries]) == (Decimal("5000"), Decimal("1900"))
+
+    def test_letter_wins_over_a_sign(self):
+        # As "-10.00 CR" reads as 10 in: the letter is the bank's direction.
+        # In 50 + 20 = 70, out 30.
+        assert self._totals(["-50,00 C", "-30,00 D", "(20,00) C"]) == (Decimal("70"), Decimal("30"))
+
+    def test_lines_without_a_letter_keep_their_sign(self):
+        assert self._totals(["5.000,00 C", "1.500,00 D", "-400,00", "70,00"]) == (Decimal("5070"), Decimal("1900"))
+
+    @pytest.mark.parametrize("cell", [
+        "10,00 USD", "10,00 CAD", "10,00 BTC", "10,00 XDR", "CRC 10,00", "10,00 kr", "10,00 đ", "10,00c", "10,00 d",
+    ])
+    def test_currency_marks_and_small_letters_still_read_as_before(self, cell):
+        # A code that ends in C or D, or a lower-case letter, is not a direction.
+        assert self._totals([cell]) == (Decimal("10"), Decimal("0"))
+        assert self._totals(["-" + cell]) == (Decimal("0"), Decimal("10"))
+
+    def test_a_lone_letter_is_not_an_amount(self):
+        csv_content = "Data;Descrição;Valor\n05/11/2026;Linha;D\n"
+        transactions, failed_rows = parse_csv(csv_content.encode("utf-8"))
+        assert transactions == []
+        assert [(f.raw_value, f.error_reason) for f in failed_rows] == [("D", "invalid_amount")]
+
+    def test_negating_the_amounts_flips_the_letter_too(self):
+        assert self._totals(["5.000,00 C", "1.500,00 D"], flip_amount=True) == (Decimal("1500"), Decimal("5000"))
+
+    def test_letter_makes_the_file_signed_for_the_type_words(self):
+        # A D in the amount column is a sign, so "Crédito" on the 50 names the
+        # payment method and the amounts decide: 50 out, 30 in.
+        csv_content = (
+            "Data;Descrição;Valor;Tipo\n"
+            "05/11/2026;Compra;50,00 D;Crédito\n"
+            "06/11/2026;Estorno;30,00;Débito\n"
+        )
+        transactions, failed_rows = parse_csv(csv_content.encode("utf-8"))
+        assert failed_rows == []
+        assert [(t.type, t.amount) for t in transactions] == [
+            ("debit", Decimal("50.00")), ("credit", Decimal("30.00")),
+        ]
+
+    def test_inflow_and_outflow_columns_read_as_before(self):
+        # The columns give the direction; the letter there is not read as a sign.
+        csv_content = (
+            "Data;Descrição;Entrou;Saiu\n"
+            "05/11/2026;Salario;5.000,00 C;\n"
+            "06/11/2026;Aluguel;;1.500,00 D\n"
+        )
+        transactions, failed_rows = parse_csv(
+            csv_content.encode("utf-8"), inflow_column="Entrou", outflow_column="Saiu"
+        )
+        assert failed_rows == []
+        assert [(t.type, t.amount) for t in transactions] == [
+            ("credit", Decimal("5000.00")), ("debit", Decimal("1500.00")),
+        ]
+
+    def test_xlsx_text_cells_with_the_letter(self):
+        cells = [("Salario", "5.000,00 C"), ("Aluguel", "1.500,00 D"), ("Mercado", "400,00 D")]
+        rows = "".join(
+            f'<row r="{n}">'
+            f'<c r="A{n}" t="inlineStr"><is><t>05/11/2026</t></is></c>'
+            f'<c r="B{n}" t="inlineStr"><is><t>{desc}</t></is></c>'
+            f'<c r="C{n}" t="inlineStr"><is><t>{amount}</t></is></c>'
+            "</row>"
+            for n, (desc, amount) in enumerate(cells, start=2)
+        )
+        sheet_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+            '<row r="1">'
+            '<c r="A1" t="inlineStr"><is><t>Data</t></is></c>'
+            '<c r="B1" t="inlineStr"><is><t>Descrição</t></is></c>'
+            '<c r="C1" t="inlineStr"><is><t>Valor</t></is></c>'
+            "</row>"
+            f"{rows}</sheetData></worksheet>"
+        )
+        transactions, failed = parse_xlsx(_build_test_xlsx(sheet_xml=sheet_xml))
+        assert failed == []
+        assert [(t.description, t.type, t.amount) for t in transactions] == [
+            ("Salario", "credit", Decimal("5000.00")),
+            ("Aluguel", "debit", Decimal("1500.00")),
+            ("Mercado", "debit", Decimal("400.00")),
+        ]
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 # CSV CATEGORY COLUMN TESTS
 # ═══════════════════════════════════════════════════════════════════════════
